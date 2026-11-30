@@ -29,7 +29,7 @@ runs:
           rm -rf "$SRC"
           git clone --depth 1 --branch "v$FB_VERSION" https://github.com/FirebirdSQL/firebird.git "$SRC"
           cd "$SRC"
-          ./autogen.sh --prefix="$FB_HOME" --with-builtin-tommath
+          ./autogen.sh --prefix="$FB_HOME" --with-builtin-tommath --with-builtin-tomcrypt
           make -j"$(/usr/bin/nproc)"
           make dist
           # make dist writes a Firebird-*.tar.gz below gen/; locate it rather

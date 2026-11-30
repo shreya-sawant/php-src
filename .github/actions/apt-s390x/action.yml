@@ -73,6 +73,7 @@ runs:
           dovecot-imapd \
           sendmail \
           libtool \
+          libtool-bin \
           automake \
           libncurses-dev \
           zlib1g-dev \

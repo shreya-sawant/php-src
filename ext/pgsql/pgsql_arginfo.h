@@ -1,5 +1,5 @@
 /* This is a generated file, edit pgsql.stub.php instead.
- * Stub hash: a9b191d12693f913c9573da7354398bf36e9e019 */
+ * Stub hash: 1b6f14fde7bfe0ab7f8d745fee727451b7dc84ee */
 
 #include "zend_attributes.h"
 #include "zend_constants.h"

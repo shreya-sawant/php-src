@@ -3199,7 +3199,7 @@ PHPAPI bool php_array_data_shuffle(php_random_algo_with_state engine, zval *arra
 	}
 
 	if (EXPECTED(!HT_HAS_ITERATORS(hash))) {
-		if (hash->nNumUsed != hash->nNumOfElements) {
+		if (!HT_IS_WITHOUT_HOLES(hash)) {
 			for (j = 0, idx = 0; idx < hash->nNumUsed; idx++) {
 				zv = hash->arPacked + idx;
 				if (Z_TYPE_P(zv) == IS_UNDEF) continue;
@@ -3227,7 +3227,7 @@ PHPAPI bool php_array_data_shuffle(php_random_algo_with_state engine, zval *arra
 	} else {
 		zend_long iter_pos = zend_hash_iterators_lower_pos(hash, 0);
 
-		if (hash->nNumUsed != hash->nNumOfElements) {
+		if (!HT_IS_WITHOUT_HOLES(hash)) {
 			for (j = 0, idx = 0; idx < hash->nNumUsed; idx++) {
 				zv = hash->arPacked + idx;
 				if (Z_TYPE_P(zv) == IS_UNDEF) continue;
@@ -3853,7 +3853,7 @@ static inline Bucket* find_bucket_at_offset(HashTable* ht, zend_long offset)
 {
 	zend_long pos;
 	Bucket *bucket;
-	ZEND_ASSERT(offset >= 0 && offset <= ht->nNumOfElements);
+	ZEND_ASSERT(offset >= 0 && offset <= zend_hash_num_elements(ht));
 	if (HT_IS_WITHOUT_HOLES(ht)) {
 		/* There's no need to iterate over the array to filter out holes if there are no holes */
 		return ht->arData + offset;
@@ -3879,7 +3879,7 @@ static inline zval* find_packed_val_at_offset(HashTable* ht, zend_long offset)
 {
 	zend_long pos;
 	zval *zv;
-	ZEND_ASSERT(offset >= 0 && offset <= ht->nNumOfElements);
+	ZEND_ASSERT(offset >= 0 && offset <= zend_hash_num_elements(ht));
 	if (HT_IS_WITHOUT_HOLES(ht)) {
 		/* There's no need to iterate over the array to filter out holes if there are no holes */
 		return ht->arPacked + offset;
@@ -4518,21 +4518,27 @@ PHP_FUNCTION(array_key_first)
 }
 /* }}} */
 
-/* {{{ Get the key of the last element of the array */
 PHP_FUNCTION(array_key_last)
 {
-	zval *stack;    /* Input stack */
-	HashPosition pos;
+	HashTable *array;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
-		Z_PARAM_ARRAY(stack)
+		Z_PARAM_ARRAY_HT(array)
 	ZEND_PARSE_PARAMETERS_END();
 
-	HashTable *target_hash = Z_ARRVAL_P (stack);
-	zend_hash_internal_pointer_end_ex(target_hash, &pos);
-	zend_hash_get_current_key_zval_ex(target_hash, return_value, &pos);
+	if (HT_IS_PACKED(array)) {
+		ZEND_HASH_PACKED_REVERSE_FOREACH_KEY(array, zend_ulong index) {
+			RETURN_LONG(index);
+		} ZEND_HASH_FOREACH_END();
+	} else {
+		ZEND_HASH_MAP_REVERSE_FOREACH_KEY(array, zend_ulong index, zend_string *key) {
+			if (key) {
+				RETURN_STR_COPY(key);
+			}
+			RETURN_LONG(index);
+		} ZEND_HASH_FOREACH_END();
+	}
 }
-/* }}} */
 
 PHP_FUNCTION(array_first)
 {
@@ -5013,6 +5019,51 @@ static void array_bucketindex_swap(void *p, void *q)
 	*g = t;
 }
 
+/* Use the SplitMix64 and 32-bit Mueller mixers from zend_jit_hash() to spread
+ * high bits into the bucket index without mapping distinct integers to the same key. */
+static zend_always_inline zend_ulong php_array_unique_mix(zend_ulong h)
+{
+#if SIZEOF_ZEND_LONG == 8
+	h = (h ^ (h >> 30)) * Z_UL(0xbf58476d1ce4e5b9);
+	h = (h ^ (h >> 27)) * Z_UL(0x94d049bb133111eb);
+	return h ^ (h >> 31);
+#else
+	h = ((h >> 16) ^ h) * Z_UL(0x45d9f3b);
+	h = ((h >> 16) ^ h) * Z_UL(0x45d9f3b);
+	return (h >> 16) ^ h;
+#endif
+}
+
+static zend_always_inline zval *php_array_unique_add_string(HashTable *seen, zend_string *str, bool has_int)
+{
+	zend_ulong h;
+	if (has_int && ZEND_HANDLE_NUMERIC(str, h)) {
+		return zend_hash_index_add_empty_element(seen, php_array_unique_mix(h));
+	}
+	return zend_hash_add_empty_element(seen, str);
+}
+
+static void php_array_unique_rekey_strings(HashTable *seen)
+{
+	bool changed = false;
+	uint32_t n = seen->nNumUsed;
+
+	for (uint32_t i = 0; i < n; i++) {
+		zend_ulong h;
+		Bucket *p = &seen->arData[i];
+		if (p->key && ZEND_HANDLE_NUMERIC(p->key, h)) {
+			zend_string_release(p->key);
+			p->key = NULL;
+			p->h = php_array_unique_mix(h);
+			changed = true;
+		}
+	}
+
+	if (changed) {
+		zend_hash_rehash(seen);
+	}
+}
+
 /* {{{ Removes duplicate values from array */
 PHP_FUNCTION(array_unique)
 {
@@ -5029,7 +5080,7 @@ PHP_FUNCTION(array_unique)
 		Z_PARAM_LONG(sort_type)
 	ZEND_PARSE_PARAMETERS_END();
 
-	if (Z_ARRVAL_P(array)->nNumOfElements <= 1) {	/* nothing to do */
+	if (zend_hash_num_elements(Z_ARRVAL_P(array)) <= 1) {	/* nothing to do */
 		ZVAL_COPY(return_value, array);
 		return;
 	}
@@ -5043,15 +5094,26 @@ PHP_FUNCTION(array_unique)
 		zend_hash_init(&seen, zend_hash_num_elements(Z_ARRVAL_P(array)), NULL, NULL, 0);
 		array_init(return_value);
 
+		bool has_int = false;
 		ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(array), num_key, str_key, val) {
 			zval *retval;
-			if (Z_TYPE_P(val) == IS_STRING) {
-				retval = zend_hash_add_empty_element(&seen, Z_STR_P(val));
+			if (EXPECTED(Z_TYPE_P(val) == IS_STRING)) {
+				retval = php_array_unique_add_string(&seen, Z_STR_P(val), has_int);
 			} else {
-				zend_string *tmp_str_val;
-				zend_string *str_val = zval_get_tmp_string(val, &tmp_str_val);
-				retval = zend_hash_add_empty_element(&seen, str_val);
-				zend_tmp_string_release(tmp_str_val);
+				zval *lookup_val = val;
+				ZVAL_DEREF(lookup_val);
+				if (Z_TYPE_P(lookup_val) == IS_LONG) {
+					if (!has_int) {
+						has_int = true;
+						php_array_unique_rekey_strings(&seen);
+					}
+					retval = zend_hash_index_add_empty_element(&seen, php_array_unique_mix((zend_ulong) Z_LVAL_P(lookup_val)));
+				} else {
+					zend_string *tmp_str_val;
+					zend_string *str_val = zval_get_tmp_string(lookup_val, &tmp_str_val);
+					retval = php_array_unique_add_string(&seen, str_val, has_int);
+					zend_tmp_string_release(tmp_str_val);
+				}
 			}
 
 			if (retval) {
@@ -5083,7 +5145,7 @@ PHP_FUNCTION(array_unique)
 	}
 
 	/* create and sort array with pointers to the target_hash buckets */
-	arTmp = pemalloc((Z_ARRVAL_P(array)->nNumOfElements + 1) * sizeof(struct bucketindex), GC_FLAGS(Z_ARRVAL_P(array)) & IS_ARRAY_PERSISTENT);
+	arTmp = pemalloc((zend_hash_num_elements(Z_ARRVAL_P(array)) + 1) * sizeof(struct bucketindex), GC_FLAGS(Z_ARRVAL_P(array)) & IS_ARRAY_PERSISTENT);
 	if (HT_IS_PACKED(Z_ARRVAL_P(array))) {
 		zval *zv = Z_ARRVAL_P(array)->arPacked;
 		for (i = 0, idx = 0; idx < Z_ARRVAL_P(array)->nNumUsed; idx++, zv++) {
@@ -5174,6 +5236,9 @@ static void php_array_intersect_key(INTERNAL_FUNCTION_PARAMETERS, int data_compa
 	char *param_spec;
 	zend_string *key;
 	zend_ulong h;
+	PHP_ARRAY_CMP_FUNC_VARS;
+
+	PHP_ARRAY_CMP_FUNC_BACKUP();
 
 	/* Get the argument count */
 	argc = ZEND_NUM_ARGS();
@@ -5192,12 +5257,14 @@ static void php_array_intersect_key(INTERNAL_FUNCTION_PARAMETERS, int data_compa
 	}
 
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), param_spec, &args, &argc, &BG(user_compare_fci), &BG(user_compare_fci_cache)) == FAILURE) {
+		PHP_ARRAY_CMP_FUNC_RESTORE();
 		RETURN_THROWS();
 	}
 
 	for (i = 0; i < argc; i++) {
 		if (Z_TYPE(args[i]) != IS_ARRAY) {
 			zend_argument_type_error(i + 1, "must be of type array, %s given", zend_zval_value_name(&args[i]));
+			PHP_ARRAY_CMP_FUNC_RESTORE();
 			RETURN_THROWS();
 		}
 	}
@@ -5241,6 +5308,8 @@ static void php_array_intersect_key(INTERNAL_FUNCTION_PARAMETERS, int data_compa
 			}
 		}
 	} ZEND_HASH_FOREACH_END();
+
+	PHP_ARRAY_CMP_FUNC_RESTORE();
 }
 /* }}} */
 
@@ -5352,7 +5421,7 @@ static void php_array_intersect(INTERNAL_FUNCTION_PARAMETERS, int behavior, int 
 			goto out;
 		}
 		hash = Z_ARRVAL(args[i]);
-		list = (Bucket *) pemalloc((hash->nNumOfElements + 1) * sizeof(Bucket), GC_FLAGS(hash) & IS_ARRAY_PERSISTENT);
+		list = (Bucket *) pemalloc((zend_hash_num_elements(hash) + 1) * sizeof(Bucket), GC_FLAGS(hash) & IS_ARRAY_PERSISTENT);
 		lists[i] = list;
 		ptrs[i] = list;
 		if (HT_IS_PACKED(hash)) {
@@ -5372,13 +5441,13 @@ static void php_array_intersect(INTERNAL_FUNCTION_PARAMETERS, int behavior, int 
 			}
 		}
 		ZVAL_UNDEF(&list->val);
-		if (hash->nNumOfElements > 1) {
+		if (zend_hash_num_elements(hash) > 1) {
 			if (behavior == INTERSECT_NORMAL) {
-				zend_sort((void *) lists[i], hash->nNumOfElements,
+				zend_sort((void *) lists[i], zend_hash_num_elements(hash),
 						sizeof(Bucket), (compare_func_t) intersect_data_compare_func,
 						(swap_func_t)zend_hash_bucket_swap);
 			} else if (behavior & INTERSECT_ASSOC) { /* triggered also when INTERSECT_KEY */
-				zend_sort((void *) lists[i], hash->nNumOfElements,
+				zend_sort((void *) lists[i], zend_hash_num_elements(hash),
 						sizeof(Bucket), (compare_func_t) intersect_key_compare_func,
 						(swap_func_t)zend_hash_bucket_swap);
 			}
@@ -5783,16 +5852,21 @@ static void php_array_diff_key(INTERNAL_FUNCTION_PARAMETERS, int data_compare_ty
 	zval *val, *data;
 	zend_string *key;
 	zend_ulong h;
+	PHP_ARRAY_CMP_FUNC_VARS;
+
+	PHP_ARRAY_CMP_FUNC_BACKUP();
 
 	/* Get the argument count */
 	argc = ZEND_NUM_ARGS();
 	if (data_compare_type == DIFF_COMP_DATA_USER) {
 		if (zend_parse_parameters(ZEND_NUM_ARGS(), "+f", &args, &argc, &BG(user_compare_fci), &BG(user_compare_fci_cache)) == FAILURE) {
+			PHP_ARRAY_CMP_FUNC_RESTORE();
 			RETURN_THROWS();
 		}
 		diff_data_compare_func = zval_user_compare;
 	} else {
 		if (zend_parse_parameters(ZEND_NUM_ARGS(), "+", &args, &argc) == FAILURE) {
+			PHP_ARRAY_CMP_FUNC_RESTORE();
 			RETURN_THROWS();
 		}
 		if (data_compare_type == DIFF_COMP_DATA_INTERNAL) {
@@ -5803,6 +5877,7 @@ static void php_array_diff_key(INTERNAL_FUNCTION_PARAMETERS, int data_compare_ty
 	for (i = 0; i < argc; i++) {
 		if (Z_TYPE(args[i]) != IS_ARRAY) {
 			zend_argument_type_error(i + 1, "must be of type array, %s given", zend_zval_value_name(&args[i]));
+			PHP_ARRAY_CMP_FUNC_RESTORE();
 			RETURN_THROWS();
 		}
 	}
@@ -5846,6 +5921,8 @@ static void php_array_diff_key(INTERNAL_FUNCTION_PARAMETERS, int data_compare_ty
 			}
 		}
 	} ZEND_HASH_FOREACH_END();
+
+	PHP_ARRAY_CMP_FUNC_RESTORE();
 }
 /* }}} */
 
@@ -5956,7 +6033,7 @@ static void php_array_diff(INTERNAL_FUNCTION_PARAMETERS, int behavior, int data_
 			goto out;
 		}
 		hash = Z_ARRVAL(args[i]);
-		list = (Bucket *) pemalloc((hash->nNumOfElements + 1) * sizeof(Bucket), GC_FLAGS(hash) & IS_ARRAY_PERSISTENT);
+		list = (Bucket *) pemalloc((zend_hash_num_elements(hash) + 1) * sizeof(Bucket), GC_FLAGS(hash) & IS_ARRAY_PERSISTENT);
 		lists[i] = list;
 		ptrs[i] = list;
 		if (HT_IS_PACKED(hash)) {
@@ -5976,13 +6053,13 @@ static void php_array_diff(INTERNAL_FUNCTION_PARAMETERS, int behavior, int data_
 			}
 		}
 		ZVAL_UNDEF(&list->val);
-		if (hash->nNumOfElements > 1) {
+		if (zend_hash_num_elements(hash) > 1) {
 			if (behavior == DIFF_NORMAL) {
-				zend_sort((void *) lists[i], hash->nNumOfElements,
+				zend_sort((void *) lists[i], zend_hash_num_elements(hash),
 						sizeof(Bucket), (compare_func_t) diff_data_compare_func,
 						(swap_func_t)zend_hash_bucket_swap);
 			} else if (behavior & DIFF_ASSOC) { /* triggered also when DIFF_KEY */
-				zend_sort((void *) lists[i], hash->nNumOfElements,
+				zend_sort((void *) lists[i], zend_hash_num_elements(hash),
 						sizeof(Bucket), (compare_func_t) diff_key_compare_func,
 						(swap_func_t)zend_hash_bucket_swap);
 			}
@@ -7201,6 +7278,7 @@ PHP_FUNCTION(array_map)
 					/* If no callback, the result will be an array, consisting of current
 					 * entries from all arrays. */
 					if (ZEND_HAS_OOM()) {
+						ZEND_HASH_FILL_FINISH();
 						efree(array_pos);
 						RETURN_OOM();
 					}

@@ -575,6 +575,7 @@ AC_CHECK_FUNCS([
   setenv
   setitimer
   shutdown
+  sigaction
   sigprocmask
   splice
   statfs
@@ -1660,7 +1661,6 @@ PHP_ADD_SOURCES([main], m4_normalize([
     main.c
     network.c
     output.c
-    php_content_types.c
     php_ini_builder.c
     php_ini.c
     php_glob.c
@@ -1813,7 +1813,6 @@ PHP_ADD_SOURCES([Zend], m4_normalize([
     zend_partial.c
     zend_property_hooks.c
     zend_ptr_stack.c
-    zend_signal.c
     zend_smart_str.c
     zend_sort.c
     zend_stack.c

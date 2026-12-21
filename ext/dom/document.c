@@ -1146,7 +1146,7 @@ static void libxml_fixup_name_and_content_outer(xmlDocPtr src_doc, xmlDocPtr dst
 		}
 	}
 
-	if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE) {
+	if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_DOCUMENT_FRAG_NODE) {
 		for (xmlNodePtr child = node->children; child != NULL; child = child->next) {
 			libxml_fixup_name_and_content_outer(src_doc, dst_doc, child);
 		}
@@ -1168,7 +1168,13 @@ bool php_dom_adopt_node(xmlNodePtr nodep, dom_object *dom_object_new_document, x
 			xmlUnlinkNode(nodep);
 			xmlSetTreeDoc(nodep, new_document);
 			php_dom_libxml_ns_mapper *ns_mapper = php_dom_get_ns_mapper(dom_object_new_document);
-			php_dom_libxml_reconcile_modern(ns_mapper, nodep);
+			if (nodep->type == XML_DOCUMENT_FRAG_NODE) {
+				for (xmlNodePtr child = nodep->children; child != NULL; child = child->next) {
+					php_dom_libxml_reconcile_modern(ns_mapper, child);
+				}
+			} else {
+				php_dom_libxml_reconcile_modern(ns_mapper, nodep);
+			}
 		} else {
 			int ret = xmlDOMWrapAdoptNode(NULL, old_doc, nodep, new_document, NULL, /* options, unused */ 0);
 			if (UNEXPECTED(ret != 0)) {
@@ -1208,8 +1214,15 @@ static void dom_document_adopt_node(INTERNAL_FUNCTION_PARAMETERS, bool modern)
 		|| nodep->type == XML_DOCUMENT_TYPE_NODE
 		|| nodep->type == XML_DTD_NODE
 		|| nodep->type == XML_ENTITY_NODE
+		|| nodep->type == XML_ELEMENT_DECL
+		|| nodep->type == XML_ATTRIBUTE_DECL
+		|| nodep->type == XML_ENTITY_DECL
 		|| nodep->type == XML_NOTATION_NODE)) {
 		php_dom_throw_error(NOT_SUPPORTED_ERR, dom_get_strict_error(dom_object_nodep->document));
+		RETURN_FALSE;
+	}
+
+	if (dom_throw_if_node_read_only(dom_object_nodep->document, nodep)) {
 		RETURN_FALSE;
 	}
 
@@ -1253,6 +1266,10 @@ PHP_METHOD(DOMDocument, normalizeDocument)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	DOM_GET_OBJ(docp, id, xmlDocPtr, intern);
+
+	if (dom_throw_if_node_read_only(intern->document, (xmlNodePtr) docp)) {
+		return;
+	}
 
 	php_dom_normalize_legacy((xmlNodePtr) docp);
 }
@@ -1801,6 +1818,10 @@ PHP_METHOD(DOMDocument, xinclude)
 
 	DOM_GET_OBJ(docp, ZEND_THIS, xmlDocPtr, intern);
 
+	if (dom_throw_if_node_read_only(intern->document, (xmlNodePtr) docp)) {
+		RETURN_FALSE;
+	}
+
 	int err = dom_perform_xinclude(docp, intern, flags);
 
 	if (err) {
@@ -1826,6 +1847,10 @@ PHP_METHOD(Dom_XMLDocument, xinclude)
 	}
 
 	DOM_GET_OBJ(docp, ZEND_THIS, xmlDocPtr, intern);
+
+	if (dom_throw_if_node_read_only(intern->document, (xmlNodePtr) docp)) {
+		RETURN_THROWS();
+	}
 
 	int err = dom_perform_xinclude(docp, intern, flags);
 

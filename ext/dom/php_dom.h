@@ -194,6 +194,7 @@ bool php_dom_fragment_insertion_hierarchy_check_pre_insertion(xmlNodePtr parent,
 bool php_dom_fragment_insertion_hierarchy_check_replace(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr child);
 void php_dom_node_append(php_libxml_ref_obj *document, xmlNodePtr node, xmlNodePtr parent);
 bool php_dom_pre_insert(php_libxml_ref_obj *document, xmlNodePtr node, xmlNodePtr parent, xmlNodePtr insertion_point);
+bool php_dom_pre_insert_is_valid_before_adopt(php_libxml_ref_obj *document, xmlNodePtr node, xmlNodePtr parent, xmlNodePtr insertion_point);
 bool php_dom_pre_insert_is_parent_invalid(xmlNodePtr parent);
 void dom_parent_node_query_selector(xmlNodePtr thisp, dom_object *intern, zval *return_value, const zend_string *selectors_str);
 void dom_parent_node_query_selector_all(xmlNodePtr thisp, dom_object *intern, zval *return_value, const zend_string *selectors_str);
@@ -257,6 +258,15 @@ static zend_always_inline void php_dom_mark_cache_tag_up_to_date_from_doc_ref(ph
 	ZEND_ASSERT(cache_tag != NULL);
 	ZEND_ASSERT(document != NULL);
 	cache_tag->modification_nr = document->cache_tag.modification_nr;
+}
+
+static zend_always_inline bool dom_throw_if_node_read_only(php_libxml_ref_obj *document, const xmlNode *node)
+{
+	if (php_libxml_is_node_read_only(document, node)) {
+		php_dom_throw_read_only_node_error(document);
+		return true;
+	}
+	return false;
 }
 
 static zend_always_inline bool php_dom_follow_spec_node(const xmlNode *node)

@@ -341,18 +341,11 @@ static inline bool accel_restart_is_active(void)
 	return false;
 }
 
-#if defined(ZTS) && !defined(ZEND_WIN32)
-/* fcntl() locks belong to the process, so under ZTS they cannot tell which threads
- * use SHM (GH-8739). The threads of this process that use SHM are counted here, and
- * the process holds the reader lock (byte 1) whenever the count is not zero, so other
- * processes still see it. A restart needs a zero count and a write lock on byte 1.
- * The 0 <-> 1 transitions and the restart are serialized by accel_zts_readers_mutex,
- * other changes of the count are lock-free. */
-static MUTEX_T accel_zts_readers_mutex = NULL;
-static atomic_int accel_zts_readers;
-static time_t accel_zts_next_warning;
-
-static bool accel_zts_lock_reader_byte(int cmd, int type)
+#ifndef ZEND_WIN32
+/* A request becomes a reader of SHM only in RINIT, holding the reader lock (byte 1)
+ * until accel_post_deactivate(). A restart takes the write lock on byte 1, so it waits
+ * for the readers, and requests wait in RINIT while the restart runs. */
+static bool accel_lock_reader_byte(int cmd, int type)
 {
 	struct flock lock;
 
@@ -363,6 +356,18 @@ static bool accel_zts_lock_reader_byte(int cmd, int type)
 
 	return fcntl(lock_file, cmd, &lock) != -1;
 }
+#endif
+
+#if defined(ZTS) && !defined(ZEND_WIN32)
+/* fcntl() locks belong to the process, so under ZTS they cannot tell which threads
+ * use SHM (GH-8739). The threads of this process that use SHM are counted here, and
+ * the process holds the reader lock (byte 1) whenever the count is not zero, so other
+ * processes still see it. A restart needs a zero count and a write lock on byte 1.
+ * The 0 <-> 1 transitions and the restart are serialized by accel_zts_readers_mutex,
+ * other changes of the count are lock-free. */
+static MUTEX_T accel_zts_readers_mutex = NULL;
+static atomic_int accel_zts_readers;
+static time_t accel_zts_next_warning;
 
 /* Adds (+1, only from RINIT) or releases (-1) a reference of the calling thread.
  * Does not use ZCG() as it is also called from accel_globals_dtor(). */
@@ -380,7 +385,7 @@ static bool accel_zts_readers_add(int delta)
 	tsrm_mutex_lock(accel_zts_readers_mutex);
 	count = atomic_load(&accel_zts_readers);
 	/* waits while another process restarts the cache (it holds the write lock) */
-	if (count == 0 && !accel_zts_lock_reader_byte(F_SETLKW, F_RDLCK)) {
+	if (count == 0 && !accel_lock_reader_byte(F_SETLKW, F_RDLCK)) {
 		zend_accel_error(ACCEL_LOG_DEBUG, "UpdateC(+1):  %s (%d)", strerror(errno), errno);
 		tsrm_mutex_unlock(accel_zts_readers_mutex);
 		return false;
@@ -388,10 +393,27 @@ static bool accel_zts_readers_add(int delta)
 	while (!atomic_compare_exchange_strong(&accel_zts_readers, &count, count + delta));
 	if (count + delta == 0) {
 		/* the last reader of this process; unlock before another thread may relock */
-		accel_zts_lock_reader_byte(F_SETLK, F_UNLCK);
+		accel_lock_reader_byte(F_SETLK, F_UNLCK);
 	}
 	tsrm_mutex_unlock(accel_zts_readers_mutex);
 	return true;
+}
+#endif
+
+#ifndef ZEND_WIN32
+/* Makes the request a reader of SHM; called only from RINIT */
+static bool accel_reader_enter(void)
+{
+#ifdef ZTS
+	return accel_zts_readers_add(1);
+#else
+	/* waits while another process restarts the cache (it holds the write lock) */
+	if (!accel_lock_reader_byte(F_SETLKW, F_RDLCK)) {
+		zend_accel_error(ACCEL_LOG_DEBUG, "UpdateC(+1):  %s (%d)", strerror(errno), errno);
+		return false;
+	}
+	return true;
+#endif
 }
 #endif
 
@@ -402,22 +424,10 @@ static inline zend_result accel_activate_add(void)
 	SHM_UNPROTECT();
 	INCREMENT(mem_usage);
 	SHM_PROTECT();
-#elif defined(ZTS)
-	/* A thread becomes a reader only in RINIT, see accel_zts_readers_add(). A request
+#else
+	/* A request becomes a reader only in RINIT, see accel_reader_enter(). A request
 	 * that was not admitted there must not start to use SHM later. */
 	return FAILURE;
-#else
-	struct flock mem_usage_lock;
-
-	mem_usage_lock.l_type = F_RDLCK;
-	mem_usage_lock.l_whence = SEEK_SET;
-	mem_usage_lock.l_start = 1;
-	mem_usage_lock.l_len = 1;
-
-	if (fcntl(lock_file, F_SETLK, &mem_usage_lock) == -1) {
-		zend_accel_error(ACCEL_LOG_DEBUG, "UpdateC(+1):  %s (%d)", strerror(errno), errno);
-		return FAILURE;
-	}
 #endif
 	return SUCCESS;
 }
@@ -621,13 +631,15 @@ zend_string* ZEND_FASTCALL accel_new_interned_string(zend_string *str)
 	s = ZCSG(interned_strings).top;
 	hash_slot = STRTAB_HASH_TO_SLOT(&ZCSG(interned_strings), h);
 	STRTAB_COLLISION(s) = *hash_slot;
-	*hash_slot = STRTAB_STR_TO_POS(&ZCSG(interned_strings), s);
 	GC_SET_REFCOUNT(s, 2);
 	GC_TYPE_INFO(s) = GC_STRING | ((IS_STR_INTERNED | IS_STR_PERMANENT) << GC_FLAGS_SHIFT)| (ZSTR_IS_VALID_UTF8(str) ? IS_STR_VALID_UTF8 : 0);
 	ZSTR_H(s) = h;
 	ZSTR_LEN(s) = ZSTR_LEN(str);
 	memcpy(ZSTR_VAL(s), ZSTR_VAL(str), ZSTR_LEN(s) + 1);
 	ZCSG(interned_strings).top = STRTAB_NEXT(s);
+	/* Publish last, a process killed before this only leaks the string */
+	atomic_thread_fence(memory_order_release);
+	*hash_slot = STRTAB_STR_TO_POS(&ZCSG(interned_strings), s);
 
 finish:
 	/* Transfer CE_CACHE map ptr slot to new interned string.
@@ -928,7 +940,6 @@ static zend_string* ZEND_FASTCALL accel_replace_string_by_shm_permanent(zend_str
 
 static void accel_use_shm_interned_strings(void)
 {
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
 	zend_shared_alloc_lock();
 
@@ -943,7 +954,6 @@ static void accel_use_shm_interned_strings(void)
 
 	zend_shared_alloc_unlock();
 	SHM_PROTECT();
-	HANDLE_UNBLOCK_INTERRUPTIONS();
 }
 
 #ifndef ZEND_WIN32
@@ -1052,20 +1062,28 @@ static inline bool accel_is_inactive(void)
 	return false;
 }
 
-#if defined(ZTS) && !defined(ZEND_WIN32)
-/* Replaces accel_is_inactive() under ZTS; called under zend_shared_alloc_lock().
- * On success the readers mutex and the write lock on byte 1 are held until
- * accel_zts_restart_end(): no thread of this process can become a reader (the count is
- * zero and may only grow from zero under the mutex), and other processes can neither
- * hold the reader lock nor take it. */
-static bool accel_zts_restart_begin(void)
+#ifndef ZEND_WIN32
+/* Replaces accel_is_inactive(); called under zend_shared_alloc_lock(). On success the
+ * write lock on byte 1 is held until accel_restart_end(): no process can hold the
+ * reader lock or take it. Under ZTS the readers mutex is held as well: no thread of
+ * this process can become a reader (the count is zero and may only grow from zero
+ * under the mutex). */
+static bool accel_restart_begin(void)
 {
+#ifndef ZTS
+	if (accel_lock_reader_byte(F_SETLK, F_WRLCK)) {
+		return true;
+	}
+	/* force_restart_timeout kills the readers */
+	(void) accel_is_inactive();
+	return false;
+#else
 	int readers;
 	time_t now;
 
 	tsrm_mutex_lock(accel_zts_readers_mutex);
 	readers = atomic_load(&accel_zts_readers);
-	if (readers == 0 && accel_zts_lock_reader_byte(F_SETLK, F_WRLCK)) {
+	if (readers == 0 && accel_lock_reader_byte(F_SETLK, F_WRLCK)) {
 		return true;
 	}
 	tsrm_mutex_unlock(accel_zts_readers_mutex);
@@ -1084,13 +1102,16 @@ static bool accel_zts_restart_begin(void)
 		accel_zts_next_warning = now + ZCG(accel_directives).force_restart_timeout;
 	}
 	return false;
+#endif
 }
 
-static void accel_zts_restart_end(void)
+static void accel_restart_end(void)
 {
-	accel_zts_lock_reader_byte(F_SETLK, F_UNLCK);
+	accel_lock_reader_byte(F_SETLK, F_UNLCK);
+#ifdef ZTS
 	accel_zts_next_warning = 0;
 	tsrm_mutex_unlock(accel_zts_readers_mutex);
+#endif
 }
 #endif
 
@@ -1393,7 +1414,6 @@ zend_string *accel_make_persistent_key(zend_string *str)
 
 					zend_string *str = accel_find_interned_string(cwd_str);
 					if (!str) {
-						HANDLE_BLOCK_INTERRUPTIONS();
 						SHM_UNPROTECT();
 						zend_shared_alloc_lock();
 						str = accel_new_interned_string(zend_string_copy(cwd_str));
@@ -1403,7 +1423,6 @@ zend_string *accel_make_persistent_key(zend_string *str)
 						}
 						zend_shared_alloc_unlock();
 						SHM_PROTECT();
-						HANDLE_UNBLOCK_INTERRUPTIONS();
 					}
 					if (str) {
 						char buf[32];
@@ -1437,7 +1456,6 @@ zend_string *accel_make_persistent_key(zend_string *str)
 
 					zend_string *str = accel_find_interned_string(ZCG(include_path));
 					if (!str) {
-						HANDLE_BLOCK_INTERRUPTIONS();
 						SHM_UNPROTECT();
 						zend_shared_alloc_lock();
 						str = accel_new_interned_string(zend_string_copy(ZCG(include_path)));
@@ -1447,7 +1465,6 @@ zend_string *accel_make_persistent_key(zend_string *str)
 						}
 						zend_shared_alloc_unlock();
 						SHM_PROTECT();
-						HANDLE_UNBLOCK_INTERRUPTIONS();
 					}
 					if (str) {
 						char buf[32];
@@ -1588,11 +1605,9 @@ zend_result zend_accel_invalidate(zend_string *filename, bool force)
 		if (force ||
 			!ZCG(accel_directives).validate_timestamps ||
 			do_validate_timestamps(persistent_script, &file_handle) == FAILURE) {
-			HANDLE_BLOCK_INTERRUPTIONS();
 			SHM_UNPROTECT();
 			zend_accel_lock_discard_script(persistent_script);
 			SHM_PROTECT();
-			HANDLE_UNBLOCK_INTERRUPTIONS();
 		}
 
 		file_handle.opened_path = NULL;
@@ -1740,7 +1755,7 @@ static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_scr
 	 * exclusive lock) */
 	bucket = zend_accel_hash_find_entry(&ZCSG(hash), new_persistent_script->script.filename);
 	if (bucket) {
-		zend_persistent_script *existing_persistent_script = (zend_persistent_script *)bucket->data;
+		zend_persistent_script *existing_persistent_script = zend_accel_hash_entry_data(bucket);
 
 		if (!existing_persistent_script->corrupted) {
 			if (key &&
@@ -2058,11 +2073,9 @@ static zend_op_array *file_cache_compile_file(zend_file_handle *file_handle, int
 	    }
 	}
 
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
 	persistent_script = zend_file_cache_script_load(file_handle);
 	SHM_PROTECT();
-	HANDLE_UNBLOCK_INTERRUPTIONS();
 	if (persistent_script) {
 		/* see bug #15471 (old BTS) */
 		if (persistent_script->script.filename) {
@@ -2211,6 +2224,7 @@ const zend_op_array *zend_accel_pfa_cache_get(
 			}
 		}
 	} else {
+		ZEND_ASSERT(EG(active));
 		op_array = zend_hash_find_ptr(&EG(partial_function_application_cache), key);
 	}
 
@@ -2308,8 +2322,33 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
 			op_array->num_dynamic_func_defs = num_retained;
 		}
 
+		ZEND_ASSERT(EG(active));
 		zend_hash_add_new_ptr(&EG(partial_function_application_cache), key, op_array);
-		zend_string_release(key);
+
+		if (!declaring_op_array && !zend_accel_in_shm((void*)declaring_lineno_ptr)) {
+			/* Also index the op_array by declaring_lineno_ptr so that zend_ast_destroy() can find and invalidate the
+			 * entry when declaring_lineno_ptr is going to be freed. */
+			zval *zv = zend_hash_index_lookup(&EG(partial_function_application_cache), (zend_ulong)(uintptr_t)declaring_lineno_ptr);
+			if (Z_TYPE_P(zv) == IS_NULL) {
+				ZVAL_STR(zv, key);
+			} else {
+				zend_array *ht;
+				if (Z_TYPE_P(zv) == IS_STRING) {
+					ht = zend_new_array(2);
+					zend_hash_next_index_insert(ht, zv);
+					ZVAL_ARR(zv, ht);
+				} else {
+					ZEND_ASSERT(Z_TYPE_P(zv) == IS_ARRAY);
+					ht = Z_ARRVAL_P(zv);
+				}
+
+				zval value;
+				ZVAL_STR(&value, key);
+				zend_hash_next_index_insert(ht, &value);
+			}
+		} else {
+			zend_string_release(key);
+		}
 
 		zend_emit_recorded_errors();
 		zend_free_recorded_errors();
@@ -2327,7 +2366,6 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
 		new_persistent_script->warnings = EG(errors).errors;
 	}
 
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
 
 	bool from_shared_memory;
@@ -2341,7 +2379,6 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
 	gc_enable(orig_gc_state);
 
 	SHM_PROTECT();
-	HANDLE_UNBLOCK_INTERRUPTIONS();
 
 	/* We may have switched to an existing persistent script that was persisted in
 	 * the meantime. Make sure to use its warnings if available. */
@@ -2440,16 +2477,14 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 				bucket = zend_accel_hash_find_entry(&ZCSG(hash), file_handle->opened_path);
 
 				if (bucket) {
-					persistent_script = (zend_persistent_script *)bucket->data;
+					persistent_script = zend_accel_hash_entry_data(bucket);
 
 					if (key && !persistent_script->corrupted) {
-						HANDLE_BLOCK_INTERRUPTIONS();
 						SHM_UNPROTECT();
 						zend_shared_alloc_lock();
 						zend_accel_add_key(key, bucket);
 						zend_shared_alloc_unlock();
 						SHM_PROTECT();
-						HANDLE_UNBLOCK_INTERRUPTIONS();
 					}
 				}
 			}
@@ -2493,7 +2528,6 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		return NULL;
 	}
 
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
 
 	/* If script is found then validate_timestamps if option is enabled */
@@ -2520,7 +2554,6 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		/* No memory left. Behave like without the Accelerator */
 		if (ZSMMG(memory_exhausted) || ZCSG(restart_pending)) {
 			SHM_PROTECT();
-			HANDLE_UNBLOCK_INTERRUPTIONS();
 			if (ZCG(accel_directives).file_cache) {
 				return file_cache_compile_file(file_handle, type);
 			}
@@ -2530,9 +2563,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		zend_begin_record_errors();
 
 		SHM_PROTECT();
-		HANDLE_UNBLOCK_INTERRUPTIONS();
 		persistent_script = opcache_compile_file(file_handle, type, &op_array);
-		HANDLE_BLOCK_INTERRUPTIONS();
 		SHM_UNPROTECT();
 
 		/* Try and cache the script and assume that it is returned from_shared_memory.
@@ -2556,7 +2587,6 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		 */
 		if (!persistent_script) {
 			SHM_PROTECT();
-			HANDLE_UNBLOCK_INTERRUPTIONS();
 			zend_emit_recorded_errors();
 			zend_free_recorded_errors();
 			return op_array;
@@ -2571,7 +2601,6 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		}
 		persistent_script->dynamic_members.last_used = ZCG(request_time);
 		SHM_PROTECT();
-		HANDLE_UNBLOCK_INTERRUPTIONS();
 
 		/* We may have switched to an existing persistent script that was persisted in
 		 * the meantime. Make sure to use its warnings if available. */
@@ -2622,7 +2651,6 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		}
 		persistent_script->dynamic_members.last_used = ZCG(request_time);
 		SHM_PROTECT();
-		HANDLE_UNBLOCK_INTERRUPTIONS();
 
 		zend_emit_recorded_errors_ex(persistent_script->num_warnings, persistent_script->warnings);
 		from_shared_memory = true;
@@ -2943,7 +2971,7 @@ static zend_string* persistent_zend_resolve_path(zend_string *filename)
 				if (key) {
 					const zend_accel_hash_entry *bucket = zend_accel_hash_find_entry(&ZCSG(hash), key);
 					if (bucket != NULL) {
-						zend_persistent_script *persistent_script = (zend_persistent_script *)bucket->data;
+						zend_persistent_script *persistent_script = zend_accel_hash_entry_data(bucket);
 						if (!persistent_script->corrupted) {
 							ZCG(cache_opline) = EG(current_execute_data) ? EG(current_execute_data)->opline : NULL;
 							ZCG(cache_persistent_script) = persistent_script;
@@ -2964,17 +2992,15 @@ static zend_string* persistent_zend_resolve_path(zend_string *filename)
 				/* lookup by real path */
 				zend_accel_hash_entry *bucket = zend_accel_hash_find_entry(&ZCSG(hash), resolved_path);
 				if (bucket) {
-					zend_persistent_script *persistent_script = (zend_persistent_script *)bucket->data;
+					zend_persistent_script *persistent_script = zend_accel_hash_entry_data(bucket);
 					if (!persistent_script->corrupted) {
 						if (key) {
 							/* add another "key" for the same bucket */
-							HANDLE_BLOCK_INTERRUPTIONS();
 							SHM_UNPROTECT();
 							zend_shared_alloc_lock();
 							zend_accel_add_key(key, bucket);
 							zend_shared_alloc_unlock();
 							SHM_PROTECT();
-							HANDLE_UNBLOCK_INTERRUPTIONS();
 						} else {
 							ZSTR_LEN(ZCG(key)) = 0;
 						}
@@ -3002,7 +3028,6 @@ static void zend_reset_cache_vars(void)
 	ZCSG(misses) = 0;
 	ZCSG(blacklist_misses) = 0;
 	ZSMMG(wasted_shared_memory) = 0;
-	ZCSG(restart_pending) = false;
 	ZCSG(force_restart_time) = 0;
 	ZCSG(map_ptr_last) = CG(map_ptr_last);
 	ZCSG(map_ptr_static_last) = zend_map_ptr_static_last;
@@ -3068,7 +3093,6 @@ ZEND_RINIT_FUNCTION(zend_accelerator)
 	}
 #endif
 
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
 
 	if (ZCG(counted)) {
@@ -3087,24 +3111,12 @@ ZEND_RINIT_FUNCTION(zend_accelerator)
 	if (ZCSG(restart_pending)) {
 		zend_shared_alloc_lock();
 		if (ZCSG(restart_pending)) { /* check again, to ensure that the cache wasn't already cleaned by another process */
-#if defined(ZTS) && !defined(ZEND_WIN32)
-			if (accel_zts_restart_begin()) {
+#ifndef ZEND_WIN32
+			if (accel_restart_begin()) {
 #else
 			if (accel_is_inactive()) {
 #endif
 				zend_accel_error(ACCEL_LOG_DEBUG, "Restarting!");
-				ZCSG(restart_pending) = false;
-				switch ZCSG(restart_reason) {
-					case ACCEL_RESTART_OOM:
-						ZCSG(oom_restarts)++;
-						break;
-					case ACCEL_RESTART_HASH:
-						ZCSG(hash_restarts)++;
-						break;
-					case ACCEL_RESTART_USER:
-						ZCSG(manual_restarts)++;
-						break;
-				}
 				accel_restart_enter();
 
 				zend_map_ptr_reset();
@@ -3132,36 +3144,58 @@ ZEND_RINIT_FUNCTION(zend_accelerator)
 				} else {
 					ZCSG(last_restart_time)++;
 				}
+				switch ZCSG(restart_reason) {
+					case ACCEL_RESTART_OOM:
+						ZCSG(oom_restarts)++;
+						break;
+					case ACCEL_RESTART_HASH:
+						ZCSG(hash_restarts)++;
+						break;
+					case ACCEL_RESTART_USER:
+						ZCSG(manual_restarts)++;
+						break;
+				}
+				/* Clear last, so the next request redoes a restart that was killed midway */
+				atomic_thread_fence(memory_order_release);
+				ZCSG(restart_pending) = false;
 				accel_restart_leave();
 
 				restarted = true;
 				restart_reason = ZCSG(restart_reason);
 
-#if defined(ZTS) && !defined(ZEND_WIN32)
-				accel_zts_restart_end();
+#ifndef ZEND_WIN32
+				accel_restart_end();
 #endif
 			}
 		}
 		zend_shared_alloc_unlock();
 	}
 
-	ZCG(accelerator_enabled) = ZCSG(accelerator_enabled);
+	/* Let readers drain for a pending restart, even one a killed process left enabled */
+	ZCG(accelerator_enabled) = ZCSG(accelerator_enabled) && !ZCSG(restart_pending);
+	/* Pairs with the release before clearing restart_pending, so last_restart_time is current */
+	atomic_thread_fence(memory_order_acquire);
 
-#if defined(ZTS) && !defined(ZEND_WIN32)
-	/* Under ZTS this is the only place where a request starts to use SHM */
+#ifndef ZEND_WIN32
+	/* This is the only place where a request starts to use SHM */
 	if (ZCG(accelerator_enabled)) {
-		if (accel_zts_readers_add(1)) {
+		if (!accel_reader_enter()) {
+			ZCG(accelerator_enabled) = false;
+		} else if (ZCSG(restart_pending)) {
+			/* A restart may have been killed while this request waited for the reader lock */
+			ZCG(counted) = true;
+			accel_deactivate_sub();
+			ZCG(counted) = false;
+			ZCG(accelerator_enabled) = false;
+		} else {
 			ZCG(counted) = true;
 			/* SHM-backed keys may be added to the PCRE cache again */
 			ZCG(pcre_reseted) = false;
-		} else {
-			ZCG(accelerator_enabled) = false;
 		}
 	}
 #endif
 
 	SHM_PROTECT();
-	HANDLE_UNBLOCK_INTERRUPTIONS();
 
 	/* Called once the SHM lock is released and the memory is protected again */
 	if (UNEXPECTED(restarted) && zend_accel_restart_hook) {
@@ -3985,20 +4019,18 @@ void zend_accel_schedule_restart(zend_accel_restart_reason reason)
 	zend_accel_error(ACCEL_LOG_DEBUG, "Restart Scheduled! Reason: %s",
 			zend_accel_restart_reason_text[reason]);
 
-	HANDLE_BLOCK_INTERRUPTIONS();
 	SHM_UNPROTECT();
-	ZCSG(restart_pending) = true;
 	ZCSG(restart_reason) = reason;
 	ZCSG(cache_status_before_restart) = ZCSG(accelerator_enabled);
-	ZCSG(accelerator_enabled) = false;
-
 	if (ZCG(accel_directives).force_restart_timeout) {
 		ZCSG(force_restart_time) = zend_accel_get_time() + ZCG(accel_directives).force_restart_timeout;
 	} else {
 		ZCSG(force_restart_time) = 0;
 	}
+	atomic_thread_fence(memory_order_release);
+	ZCSG(restart_pending) = true;
+	ZCSG(accelerator_enabled) = false;
 	SHM_PROTECT();
-	HANDLE_UNBLOCK_INTERRUPTIONS();
 }
 
 static void accel_deactivate_now(void)
@@ -5221,13 +5253,11 @@ static zend_result accel_preload(const char *config, bool in_child)
 
 		zend_shared_alloc_init_xlat_table();
 
-		HANDLE_BLOCK_INTERRUPTIONS();
 		SHM_UNPROTECT();
 
 		ZCSG(preload_script) = preload_script_in_shared_memory(script);
 
 		SHM_PROTECT();
-		HANDLE_UNBLOCK_INTERRUPTIONS();
 
 		preload_load(orig_map_ptr_static_last);
 
@@ -5238,7 +5268,6 @@ static zend_result accel_preload(const char *config, bool in_child)
 		EG(persistent_constants_count) = EG(zend_constants)->nNumUsed;
 
 		/* Store individual scripts with unlinked classes */
-		HANDLE_BLOCK_INTERRUPTIONS();
 		SHM_UNPROTECT();
 
 		i = 0;
@@ -5270,7 +5299,6 @@ static zend_result accel_preload(const char *config, bool in_child)
 #endif
 
 		SHM_PROTECT();
-		HANDLE_UNBLOCK_INTERRUPTIONS();
 
 		zend_shared_alloc_destroy_xlat_table();
 	} else {
@@ -5321,12 +5349,9 @@ static zend_result accel_finish_startup_preload(bool in_child)
 	int (*orig_header_handler)(sapi_header_struct *sapi_header, sapi_header_op_enum op, sapi_headers_struct *sapi_headers) = sapi_module.header_handler;
 	int (*orig_send_headers)(sapi_headers_struct *sapi_headers) = sapi_module.send_headers;
 	void (*orig_send_header)(sapi_header_struct *sapi_header, void *server_context)= sapi_module.send_header;
-	char *(*orig_getenv)(const char *name, size_t name_len) = sapi_module.getenv;
+	zend_string *(*orig_getenv)(const char *name, size_t name_len) = sapi_module.getenv;
 	size_t (*orig_ub_write)(const char *str, size_t str_length) = sapi_module.ub_write;
 	void (*orig_flush)(void *server_context) = sapi_module.flush;
-#ifdef ZEND_SIGNALS
-	bool old_reset_signals = SIGG(reset);
-#endif
 
 	ZCG(preloading) = true;
 
@@ -5341,10 +5366,6 @@ static zend_result accel_finish_startup_preload(bool in_child)
 	sapi_module.flush = preload_flush;
 
 	zend_interned_strings_switch_storage(1);
-
-#ifdef ZEND_SIGNALS
-	SIGG(reset) = false;
-#endif
 
 	orig_error_reporting = EG(error_reporting);
 	EG(error_reporting) = 0;
@@ -5380,11 +5401,6 @@ static zend_result accel_finish_startup_preload(bool in_child)
 
 		orig_report_memleaks = PG(report_memleaks);
 		PG(report_memleaks) = false;
-#ifdef ZEND_SIGNALS
-		/* We may not have registered signal handlers due to SIGG(reset)=0, so
-		 * also disable the check that they are registered. */
-		SIGG(check) = false;
-#endif
 		php_request_shutdown(NULL); /* calls zend_shared_alloc_unlock(); */
 		EG(class_table) = NULL;
 		EG(function_table) = NULL;
@@ -5398,9 +5414,6 @@ static zend_result accel_finish_startup_preload(bool in_child)
 		zend_shared_alloc_unlock();
 		ret = FAILURE;
 	}
-#ifdef ZEND_SIGNALS
-	SIGG(reset) = old_reset_signals;
-#endif
 
 	sapi_module.activate = orig_activate;
 	sapi_module.deactivate = orig_deactivate;

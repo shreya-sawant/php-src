@@ -334,9 +334,21 @@ jobs:
           FB_UNIT=$(systemctl list-unit-files --no-legend 'firebird*.service' | awk 'NR==1{print $1}')
           test -n "$FB_UNIT"
           sudo systemctl enable "$FB_UNIT" || true
-          sudo systemctl restart "$FB_UNIT"
           # The file stores the password quoted (ISC_PASSWORD="..."), so strip the quotes.
           FB_SYSDBA_PASSWORD=$(sudo sed -n 's/^ISC_PASSWORD=//p' "$FB_HOME/SYSDBA.password" | tr -d '"')
+          # Firebird 4 reports "Install incomplete. To complete security database
+          # initialization please CREATE USER" until SYSDBA exists in the security
+          # database, i.e. install.sh -silent did not set the SYSDBA password.
+          # Create it with an embedded connection (no host in the path) while the
+          # server is stopped, so the security database file is not locked.
+          # CREATE OR ALTER keeps this idempotent on the persistent runner.
+          # UNVERIFIED on s390x: embedded access as the "firebird" OS user.
+          FB_SEC=$(sudo find "$FB_HOME" -maxdepth 1 -name 'security*.fdb' | head -n 1)
+          test -n "$FB_SEC"
+          sudo systemctl stop "$FB_UNIT" || true
+          echo "CREATE OR ALTER USER SYSDBA PASSWORD '$FB_SYSDBA_PASSWORD' USING PLUGIN Srp;" \
+            | sudo -u firebird "$FB_HOME/bin/isql" -q -user SYSDBA "$FB_SEC"
+          sudo systemctl start "$FB_UNIT"
           FB_DB=/var/lib/firebird/data/test.fdb
           sudo install -d -o firebird -g firebird /var/lib/firebird/data
           grep -q '^test.fdb' "$FB_HOME/databases.conf" \

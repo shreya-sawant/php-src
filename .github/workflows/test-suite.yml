@@ -247,6 +247,11 @@ jobs:
       GH_CONFIG_DIR: $RUNNER_TEMP/gh-config
       CCACHE_CONFIGPATH: $RUNNER_TEMP/ccache.conf
       CCACHE_DIR: $RUNNER_TEMP/ccache
+      # zlib uses the s390x hardware deflate (DFLTCC) by default. It produces
+      # different compressed bytes than software deflate, and fails on some
+      # inputs (e.g. gzcompress() empty error), which breaks ext/zlib tests.
+      # Verified on the runner: with DFLTCC=0 all of ext/zlib/tests pass.
+      DFLTCC: '0'
     steps:
       - name: git checkout
         uses: actions/checkout@v7

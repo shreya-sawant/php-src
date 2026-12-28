@@ -1976,6 +1976,7 @@ static zend_ssa *zend_jit_trace_build_tssa(zend_jit_trace_rec *trace_buffer, uin
 				case ZEND_IS_NOT_EQUAL:
 				case ZEND_IS_SMALLER:
 				case ZEND_IS_SMALLER_OR_EQUAL:
+				case ZEND_SPACESHIP:
 				case ZEND_CASE:
 				case ZEND_IS_IDENTICAL:
 				case ZEND_IS_NOT_IDENTICAL:
@@ -5457,6 +5458,17 @@ static zend_vm_opcode_handler_t zend_jit_trace(zend_jit_trace_rec *trace_buffer,
 							goto jit_failure;
 						}
 						goto done;
+					case ZEND_SPACESHIP:
+						op1_info = OP1_INFO();
+						op2_info = OP2_INFO();
+						CHECK_OP1_TRACE_TYPE();
+						CHECK_OP2_TRACE_TYPE();
+						if (!zend_jit_spaceship(&ctx, opline,
+								op1_info, OP1_REG_ADDR(), op2_info, OP2_REG_ADDR(),
+								RES_REG_ADDR(), zend_may_throw(opline, ssa_op, op_array, ssa))) {
+							goto jit_failure;
+						}
+						goto done;
 					case ZEND_IS_EQUAL:
 					case ZEND_IS_NOT_EQUAL:
 					case ZEND_IS_SMALLER:
@@ -7188,6 +7200,10 @@ done:
 						while (call_info) {
 							if (call_info->caller_init_opline == init_opline
 									&& !call_info->is_prototype) {
+								/* callee_info is only valid as long as the callee can't be re-linked */
+								if (zend_jit_may_be_modified(p->func, op_array)) {
+									break;
+								}
 								if (op_array->fn_flags & ZEND_ACC_TRAIT_CLONE) {
 									if (init_opline->opcode == ZEND_INIT_STATIC_METHOD_CALL
 									 && init_opline->op1_type != IS_CONST) {
@@ -8759,7 +8775,11 @@ abort:
 
 int ZEND_FASTCALL zend_jit_trace_exit(uint32_t exit_num, zend_jit_registers_buf *regs)
 {
+#ifdef ZREG_TRACE_NUM
+	uint32_t trace_num = (uint32_t) regs->gpr[ZREG_TRACE_NUM];
+#else
 	uint32_t trace_num = EG(jit_trace_num);
+#endif
 	zend_execute_data *execute_data = EG(current_execute_data);
 	const zend_op *orig_opline = EX(opline);
 	const zend_op *opline;

@@ -263,6 +263,9 @@ PHP 8.7 UPGRADE NOTES
   . Added grapheme_str_pad() to pad a string to a length counted in grapheme
     clusters, the grapheme counterpart of str_pad() and mb_str_pad().
     RFC: https://wiki.php.net/rfc/grapheme_str_pad
+  . Added MessageFormatter::setTimeZone() and MessageFormatter::getTimeZone()
+    to set the time zone used for date and time arguments. null restores PHP's
+    default time zone.
 
 ========================================
 7. New Classes and Interfaces
@@ -363,7 +366,9 @@ PHP 8.7 UPGRADE NOTES
 
 - Intl:
   . Normalizer::normalize() and Normalizer::isNormalized() return directly for
-    ASCII input, in every form but Normalizer::NFKC_CF.
+    ASCII input in all forms except Normalizer::NFKC_CF. In these cases,
+    Normalizer::normalize() and normalizer_normalize() return the input
+    string without copying it.
   . Improved performance of Collator::sort() and Collator::asort() with
     Collator::SORT_REGULAR when comparing non-numeric strings.
   . Improved performance of the Locale getters (Locale::getPrimaryLanguage(),
@@ -372,6 +377,11 @@ PHP 8.7 UPGRADE NOTES
     throughout the extension.
   . Improved performance of IntlDateFormatter::format() and
     IntlChar::charName().
+  . Improved performance of grapheme_strrev() for long strings containing
+    multibyte characters.
+  . Improved performance of grapheme_strlen(), grapheme_substr(),
+    grapheme_strpos() and the related grapheme functions on ASCII strings
+    longer than 8 bytes.
 
 - PDO:
   . Improved performance of fetching rows with PDO::FETCH_OBJ.

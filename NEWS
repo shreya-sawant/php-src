@@ -114,6 +114,15 @@ PHP                                                                        NEWS
     on 64-bit Windows (GH-26334). (Xuyang Zhang)
   . NumberFormatter::setPattern() and numfmt_set_pattern() now set the global
     intl error code on failure (GH-26371). (Xuyang Zhang)
+  . Normalizer::normalize() and normalizer_normalize() now parse arguments
+    faster and avoid copying ASCII input on the fast path. (Xuyang Zhang)
+  . Improved performance of grapheme_strrev() for long strings containing
+    multibyte characters. (Weilin Du)
+  . Improved performance of grapheme_strlen(), grapheme_substr(),
+    grapheme_strpos() and related functions on ASCII strings longer than
+    8 bytes. (Artem Ukrainskiy)
+  . Added MessageFormatter::setTimeZone() and
+    MessageFormatter::getTimeZone(). (Chris Abner Herrera Navarro)
 
 - JSON:
   . Improved performance of json_encode() for strings with non-ASCII
@@ -183,6 +192,9 @@ PHP                                                                        NEWS
   . Fixed OSS-Fuzz #545352966 (default value AST of an SHM-persisted partial).
     (ndossche)
   . Fixed JIT ignoring exceptions from typed property set hooks. (David Carlier)
+  . Fixed bug GH-26388 (JIT and optimizer ignoring exceptions and diagnostics
+    from NAN coercion, untyped property set hooks, 0 ** -1 and bitwise compound
+    assignments). (David Carlier, Jiang Yuancheng)
 
 - OpenSSL:
   . Added AES-GCM-SIV support. (Rakdos8)

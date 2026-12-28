@@ -99,7 +99,7 @@ function select_jobs($repository, $trigger, $nightly, $labels, $php_version, $re
     if (version_compare($php_version, '8.4', '>=') && ($all_jobs || $test_linux_ppc64)) {
         $jobs['LINUX_PPC64'] = true;
     }
-    if (version_compare($php_version, '8.4', '>=') && ($all_jobs || $test_linux_s390x)) {
+    if ($all_jobs || !$no_jobs || $test_linux_s390x) {
         // Same matrix as LINUX_X64. s390x has no PHP JIT (see ext/opcache/config.m4),
         // which only affects the JIT test steps in the workflow, not the matrix.
         $jobs['LINUX_S390X']['matrix'] = $all_variations

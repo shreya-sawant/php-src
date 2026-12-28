@@ -1,0 +1,114 @@
+name: Setup
+description: >-
+  s390x counterpart of setup-x64. There are no Docker services on s390x, so the
+  MySQL, PostgreSQL and Firebird servers are the host packages (Firebird is
+  built by setup-firebird-s390x), configured with the same credentials as the
+  LINUX_X64 services. There is no MSSQL for s390x, so pdo_dblib and the MSSQL
+  ODBC tests skip.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -x
+        # Self-hosted runners are persistent, so slapd may already have been
+        # configured by a previous job. setup-slapd.sh is not idempotent
+        # (ldapmodify "add:" fails if the value exists), so reset slapd to a
+        # clean default configuration first.
+        sudo service slapd stop || true
+        sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y slapd
+        sudo rm -rf /etc/ldap/slapd.d /var/lib/ldap /etc/ldap/ssl
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y slapd
+        sudo service slapd start
+        sudo locale-gen de_DE
+        ./.github/scripts/setup-slapd.sh
+        # MySQL: same credentials as the LINUX_X64 service (root/root, db "test").
+        # The runner is persistent: on the first run root authenticates via the
+        # unix socket (no password), afterwards it needs the password set here.
+        sudo service mysql start
+        sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'root'; CREATE DATABASE IF NOT EXISTS test;" \
+          || mysql -h localhost -uroot -proot -e "CREATE DATABASE IF NOT EXISTS test;"
+        # PostgreSQL: same credentials as the LINUX_X64 service (postgres/postgres, db "test").
+        sudo service postgresql start
+        sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres';"
+        sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='test'" | grep -q 1 \
+          || sudo -u postgres createdb test
+        # Firebird: same credentials as the LINUX_X64 service (test/test, db "test.fdb").
+        # Firebird 4.0 built from source into /opt/firebird by setup-firebird-s390x.
+        FB_HOME=/opt/firebird
+        # Unit name differs between Firebird releases, so look it up.
+        FB_UNIT=$(systemctl list-unit-files --no-legend 'firebird*.service' | awk 'NR==1{print $1}')
+        test -n "$FB_UNIT"
+        sudo systemctl enable "$FB_UNIT" || true
+        # The file stores the password quoted (ISC_PASSWORD="..."), so strip the quotes.
+        FB_SYSDBA_PASSWORD=$(sudo sed -n 's/^ISC_PASSWORD=//p' "$FB_HOME/SYSDBA.password" | tr -d '"')
+        # Firebird 4 reports "Install incomplete. To complete security database
+        # initialization please CREATE USER" until SYSDBA exists in the security
+        # database, i.e. install.sh -silent did not set the SYSDBA password.
+        # Create it with an embedded connection (no host in the path) while the
+        # server is stopped, so the security database file is not locked.
+        # CREATE OR ALTER keeps this idempotent on the persistent runner.
+        FB_SEC=$(sudo find "$FB_HOME" -maxdepth 1 -name 'security*.fdb' | head -n 1)
+        test -n "$FB_SEC"
+        sudo systemctl stop "$FB_UNIT" || true
+        echo "CREATE OR ALTER USER SYSDBA PASSWORD '$FB_SYSDBA_PASSWORD' USING PLUGIN Srp;" \
+          | sudo -u firebird "$FB_HOME/bin/isql" -q -user SYSDBA "$FB_SEC"
+        sudo systemctl start "$FB_UNIT"
+        FB_DB=/var/lib/firebird/data/test.fdb
+        sudo install -d -o firebird -g firebird /var/lib/firebird/data
+        grep -q '^test.fdb' "$FB_HOME/databases.conf" \
+          || { echo "test.fdb = $FB_DB" | sudo tee -a "$FB_HOME/databases.conf"; sudo systemctl restart "$FB_UNIT"; }
+        # The tests run DDL as "test", so "test" must own the database (the
+        # jacobalberty/firebird image used on x64 is assumed to do the same).
+        # A database owner cannot be changed, so recreate it on every run:
+        # create a throw-away DB as SYSDBA to be able to manage users, then
+        # replace it with one owned by "test".
+        # A plain Firebird user is not allowed to create databases ("no
+        # permission for CREATE access to DATABASE"), so "test" is made an
+        # admin and creates the database with ROLE RDB$ADMIN.
+        sudo rm -f "$FB_DB"
+        echo "CREATE DATABASE 'localhost:$FB_DB' USER 'SYSDBA' PASSWORD '$FB_SYSDBA_PASSWORD';" \
+          | sudo "$FB_HOME/bin/isql" -q
+        # Run both statements so the result is the same whether or not the
+        # user already exists from a previous run (the runner is persistent).
+        echo "CREATE USER test PASSWORD 'test' GRANT ADMIN ROLE;" \
+          | sudo "$FB_HOME/bin/isql" -q -user SYSDBA -password "$FB_SYSDBA_PASSWORD" "localhost:$FB_DB" || true
+        echo "ALTER USER test SET PASSWORD 'test' GRANT ADMIN ROLE;" \
+          | sudo "$FB_HOME/bin/isql" -q -user SYSDBA -password "$FB_SYSDBA_PASSWORD" "localhost:$FB_DB" || true
+        sudo rm -f "$FB_DB"
+        echo "CREATE DATABASE 'localhost:$FB_DB' USER 'test' PASSWORD 'test' ROLE 'RDB\$ADMIN';" \
+          | sudo "$FB_HOME/bin/isql" -q
+        # Enable IPv6 on loopback so the ::1 based tests (sockets, snmp, ...) work.
+        # Best effort: ignored if the runner does not allow changing sysctls.
+        sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0 || true
+        sudo cp ext/snmp/tests/snmpd.conf /etc/snmp
+        sudo cp ext/snmp/tests/bigtest /etc/snmp
+        # snmpd.conf binds udp6:[::1]:161. If IPv6 is disabled on the host
+        # (net.ipv6.conf.all.disable_ipv6 = 1) snmpd cannot open that endpoint
+        # and exits, so drop the IPv6 listener from the installed copy only.
+        # NOTE: the IPv6 SNMP tests (ipv6.phpt, bug64124.phpt) do not skip when
+        # IPv6 is disabled, so they will fail on such a host.
+        # The shared test config is left untouched.
+        if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ]; then
+          sudo sed -i \
+            -e 's|^agentaddress .*|agentaddress udp:127.0.0.1:161|' \
+            -e '/^rocommunity6 /d' \
+            /etc/snmp/snmpd.conf
+        fi
+        # On self-hosted runners snmpd may already be running from a previous
+        # job and hold port 161, causing restart to fail. Stop it first, wait
+        # for the port to be released, then start fresh.
+        sudo service snmpd stop || true
+        sleep 2
+        if ! sudo service snmpd start; then
+          # Print why snmpd failed so the real cause is visible in the log.
+          echo "::group::snmpd diagnostics"
+          sudo systemctl status snmpd.service --no-pager -l || true
+          sudo journalctl -xeu snmpd.service --no-pager -n 50 || true
+          echo "--- UDP listeners on port 161 ---"
+          sudo ss -ulnp | grep ':161' || echo "nothing listening on 161"
+          echo "--- IPv6 enabled? (0 = yes, 1 = disabled) ---"
+          cat /proc/sys/net/ipv6/conf/all/disable_ipv6 || true
+          echo "::endgroup::"
+          exit 1
+        fi

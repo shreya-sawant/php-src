@@ -228,6 +228,117 @@ jobs:
         uses: ./.github/actions/extra-tests
       - name: Verify generated files are up to date
         uses: ./.github/actions/verify-generated-files
+  LINUX_S390X:
+    if: ${{ fromJson(inputs.branch).jobs.LINUX_S390X }}
+    # No Docker services: the MySQL, PostgreSQL and Firebird images are not
+    # available for s390x. Instead the setup-s390x action starts the distro
+    # packages on the host with the same credentials that LINUX_X64 uses.
+    # There is no MSSQL for s390x, so pdo_dblib and the MSSQL ODBC tests skip.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(inputs.branch).jobs.LINUX_S390X.matrix }}
+    name: "LINUX_S390X${{ matrix.name }}_${{ matrix.debug && 'DEBUG' || 'RELEASE' }}_${{ matrix.zts && 'ZTS' || 'NTS' }}"
+    # This runs on a self-hosted runner; see https://wiki.php.net/systems/ci
+    runs-on: [self-hosted, linux, s390x]
+    timeout-minutes: 180
+    env:
+      # /home/runner/.config/ is not writable on this self-hosted runner
+      # (owned by a different system user). Redirect both gh and ccache to
+      # the per-job runner temp dir which is always writable.
+      # runner.temp is not available at job-level env, use $RUNNER_TEMP instead.
+      GH_CONFIG_DIR: $RUNNER_TEMP/gh-config
+      CCACHE_CONFIGPATH: $RUNNER_TEMP/ccache.conf
+      CCACHE_DIR: $RUNNER_TEMP/ccache
+      # zlib uses the s390x hardware deflate (DFLTCC) by default. It produces
+      # different compressed bytes than software deflate, and fails on some
+      # inputs (e.g. gzcompress() empty error), which breaks ext/zlib tests.
+      # Verified on the runner: with DFLTCC=0 all of ext/zlib/tests pass.
+      DFLTCC: '0'
+    steps:
+      - name: git checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ fromJson(inputs.branch).ref }}
+      # MSSQL has no s390x image; skipped.
+      - name: apt
+        uses: ./.github/actions/apt-s390x
+        with:
+          asan: ${{ matrix.asan && 'true' || 'false' }}
+      - name: System info
+        run: |
+          echo "::group::Show host CPU info"
+          lscpu
+          echo "::endgroup::"
+          echo "::group::Show installed package versions"
+          dpkg -l
+          echo "::endgroup::"
+      - name: Setup Caddy server
+        uses: ./.github/actions/setup-caddy-s390x
+      # hendrikmuhs/ccache-action (used by ./.github/actions/ccache) fails on s390x
+      # with "Unsupported architecture", so use the distro ccache (installed by
+      # apt-s390x) and no GitHub cache.
+      # The job-level CCACHE_* env above is not expanded ($RUNNER_TEMP stays a
+      # literal string), so set the real paths here.
+      - name: ccache
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_CONFIGPATH=$RUNNER_TEMP/ccache.conf" >> "$GITHUB_ENV"
+          echo "CC=ccache gcc" >> "$GITHUB_ENV"
+          echo "CXX=ccache g++" >> "$GITHUB_ENV"
+      # Ubuntu 24.04 only has Firebird 3.0 (31 character identifier limit), so
+      # build Firebird 4.0 from source. Needed before ./configure (libfbclient).
+      - name: Firebird
+        if: ${{ !matrix.asan || inputs.all_variations }}
+        uses: ./.github/actions/setup-firebird-s390x
+      - name: ./configure
+        uses: ./.github/actions/configure-s390x
+        with:
+          configurationParameters: >-
+            ${{ matrix.asan && 'CFLAGS="-fsanitize=undefined,address -DZEND_TRACK_ARENA_ALLOC" LDFLAGS="-fsanitize=undefined,address"' || '' }}
+            ${{ matrix.variation && 'CFLAGS="-DZEND_RC_DEBUG=1 -DPROFITABILITY_CHECKS=0 -DZEND_VERIFY_FUNC_INFO=1"' || '' }}
+            ${{ (matrix.variation && fromJson(inputs.branch).jobs.LINUX_S390X.config.variation_enable_zend_max_execution_timers) && '--enable-zend-max-execution-timers' || '' }}
+            --${{ matrix.debug && 'enable' || 'disable' }}-debug
+            ${{ matrix.debug && 'CXXFLAGS="-D_GLIBCXX_ASSERTIONS"' || '' }}
+            --${{ matrix.zts && 'enable' || 'disable' }}-zts
+          asan: ${{ matrix.asan && 'true' || 'false' }}
+          skipSlow: ${{ (matrix.asan && !inputs.all_variations) && 'true' || 'false' }}
+      - name: make
+        run: make -j$(/usr/bin/nproc) >/dev/null
+      - name: make install
+        uses: ./.github/actions/install-linux
+      # Enable IPv6 on loopback so the ::1 based tests (sockets, openssl, snmp, ...)
+      # work. This runs for every job, including the ASAN one that skips "Setup",
+      # and before "Setup", whose snmpd config reads this setting.
+      # Best effort: ignored if the runner does not allow changing sysctls.
+      - name: Enable IPv6 on loopback
+        run: sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0 || true
+      - name: Setup
+        if: ${{ !matrix.asan || inputs.all_variations }}
+        uses: ./.github/actions/setup-s390x
+      - name: Test
+        if: ${{ inputs.all_variations || !matrix.asan }}
+        uses: ./.github/actions/test-linux
+        with:
+          runTestsParameters: >-
+            ${{ matrix.asan && '--asan' || '' }}
+            ${{ matrix.repeat && '--repeat 2' || '' }}
+            ${{ matrix.variation && '-d zend_test.observer.enabled=1 -d zend_test.observer.show_output=0' || '' }}
+      - name: Test OpCache
+        if: ${{ inputs.all_variations || matrix.asan }}
+        uses: ./.github/actions/test-linux
+        with:
+          enableOpcache: true
+          runTestsParameters: >-
+            ${{ matrix.asan && '--asan' || '' }}
+            ${{ (matrix.asan && !inputs.all_variations) && '-x' || '' }}
+            ${{ matrix.repeat && '--repeat 2' || '' }}
+            ${{ matrix.variation && '-d zend_test.observer.enabled=1 -d zend_test.observer.show_output=0' || '' }}
+      # s390x has no PHP JIT (ext/opcache/config.m4 only enables it on x86/aarch64),
+      # so the Tracing JIT and Function JIT steps from LINUX_X64 are omitted.
+      - name: Extra tests
+        uses: ./.github/actions/extra-tests
+      - name: Verify generated files are up to date
+        uses: ./.github/actions/verify-generated-files
   LINUX_X32:
     if: ${{ fromJson(inputs.branch).jobs.LINUX_X32 }}
     strategy:

@@ -304,6 +304,12 @@ jobs:
         run: make -j$(/usr/bin/nproc) >/dev/null
       - name: make install
         uses: ./.github/actions/install-linux
+      # Enable IPv6 on loopback so the ::1 based tests (sockets, openssl, snmp, ...)
+      # work. This runs for every job, including the ASAN one that skips "Setup",
+      # and before "Setup", whose snmpd config reads this setting.
+      # Best effort: ignored if the runner does not allow changing sysctls.
+      - name: Enable IPv6 on loopback
+        run: sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0 || true
       - name: Setup
         if: ${{ !matrix.asan || inputs.all_variations }}
         uses: ./.github/actions/setup-s390x
